@@ -1,0 +1,24 @@
+# ==== Backend (Maven / Java) ====
+email-writer-sb/target/
+email-writer-sb/.idea/
+email-writer-sb/*.iml
+email-writer-sb/HELP.md
+
+# ==== Frontend (Node / Vite) ====
+email-writer-react/node_modules/
+email-writer-react/dist/
+email-writer-react/dist-ssr/
+email-writer-react/*.local
+
+# ==== Environment files (never commit real secrets) ====
+.env
+*.env.local
+**/.env
+**/.env.local
+
+# ==== OS / editor cruft ====
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

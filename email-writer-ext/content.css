@@ -1,0 +1,20 @@
+/* Styling for the "AI Reply" button injected into Gmail's compose toolbar.
+   Gmail's own classes give it the correct look-and-feel out of the box; the
+   rules below only add the extra touches specific to our button. */
+
+.ai-reply-button {
+  margin-right: 8px;
+  cursor: pointer;
+  user-select: none;
+  transition: opacity 0.15s ease-in-out;
+}
+
+.ai-reply-button:hover {
+  opacity: 0.85;
+}
+
+.ai-reply-button[aria-disabled='true'] {
+  cursor: progress;
+  opacity: 0.6;
+  pointer-events: none;
+}
