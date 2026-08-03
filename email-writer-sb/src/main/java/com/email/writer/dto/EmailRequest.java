@@ -1,23 +1,17 @@
 package com.email.writer.dto;
 
 import jakarta.validation.constraints.NotBlank;
-import lombok.AllArgsConstructor;
-import lombok.Data;
-import lombok.NoArgsConstructor;
 
 /**
  * Incoming request payload for the {@code POST /api/email/generate} endpoint.
  *
  * <pre>{@code
  * {
- *   "emailContent": "Hi, it was great meeting you at the conference...",
- *   "tone": "professional"
+ * "emailContent": "Hi, it was great meeting you at the conference...",
+ * "tone": "professional"
  * }
  * }</pre>
  */
-@Data
-@NoArgsConstructor
-@AllArgsConstructor
 public class EmailRequest {
 
     @NotBlank(message = "emailContent must not be blank")
@@ -28,4 +22,28 @@ public class EmailRequest {
      * When omitted, the service defaults to a professional tone.
      */
     private String tone;
+
+    public EmailRequest() {
+    }
+
+    public EmailRequest(String emailContent, String tone) {
+        this.emailContent = emailContent;
+        this.tone = tone;
+    }
+
+    public String getEmailContent() {
+        return emailContent;
+    }
+
+    public void setEmailContent(String emailContent) {
+        this.emailContent = emailContent;
+    }
+
+    public String getTone() {
+        return tone;
+    }
+
+    public void setTone(String tone) {
+        this.tone = tone;
+    }
 }

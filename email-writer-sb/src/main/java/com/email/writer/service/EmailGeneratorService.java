@@ -4,7 +4,8 @@ import com.email.writer.dto.EmailRequest;
 import com.email.writer.exception.GeminiApiException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -19,13 +20,13 @@ import java.util.Map;
  * the Google Gemini {@code generateContent} endpoint, and extracts the plain
  * text reply out of Gemini's (fairly deeply nested) JSON response shape.
  */
-@Slf4j
 @Service
 public class EmailGeneratorService {
 
+    private static final Logger log = LoggerFactory.getLogger(EmailGeneratorService.class);
+
     private static final List<String> SUPPORTED_TONES = List.of(
-            "professional", "casual", "friendly", "academic", "concise"
-    );
+            "professional", "casual", "friendly", "academic", "concise");
 
     private final WebClient webClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -83,20 +84,19 @@ public class EmailGeneratorService {
      * endpoint expects:
      * <pre>{@code
      * {
-     *   "contents": [{
-     *     "parts": [{ "text": "<prompt>" }]
-     *   }]
+     * "contents": [{
+     * "parts": [{ "text": "<prompt>" }]
+     * }]
      * }
      * }</pre>
      */
     private Map<String, Object> buildGeminiRequestBody(String prompt) {
         return Map.of(
-                "contents", new Object[]{
-                        Map.of("parts", new Object[]{
+                "contents", new Object[] {
+                        Map.of("parts", new Object[] {
                                 Map.of("text", prompt)
                         })
-                }
-        );
+                });
     }
 
     private String callGeminiApi(Map<String, Object> requestBody) {
@@ -112,8 +112,7 @@ public class EmailGeneratorService {
         } catch (WebClientResponseException ex) {
             throw new GeminiApiException(
                     "Gemini API responded with status " + ex.getStatusCode() + ": " + ex.getResponseBodyAsString(),
-                    ex
-            );
+                    ex);
         } catch (Exception ex) {
             throw new GeminiApiException("Unable to reach the Gemini API: " + ex.getMessage(), ex);
         }
@@ -135,7 +134,8 @@ public class EmailGeneratorService {
                     .path("text");
 
             if (textNode.isMissingNode()) {
-                throw new GeminiApiException("Gemini response did not contain the expected candidates/content/parts/text structure");
+                throw new GeminiApiException(
+                        "Gemini response did not contain the expected candidates/content/parts/text structure");
             }
             return textNode.asText();
         } catch (GeminiApiException ex) {

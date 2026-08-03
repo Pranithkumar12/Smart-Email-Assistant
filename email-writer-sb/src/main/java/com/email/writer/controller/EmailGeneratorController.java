@@ -4,8 +4,8 @@ import com.email.writer.dto.EmailRequest;
 import com.email.writer.dto.EmailResponse;
 import com.email.writer.service.EmailGeneratorService;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -19,14 +19,18 @@ import org.springframework.web.bind.annotation.RestController;
  * Consumed by both the React web app and the Chrome extension's content
  * script.
  */
-@Slf4j
 @RestController
 @RequestMapping("/api/email")
-@RequiredArgsConstructor
-@CrossOrigin(originPatterns = {"http://localhost:5173", "chrome-extension://*"})
+@CrossOrigin(originPatterns = { "http://localhost:5173", "chrome-extension://*" })
 public class EmailGeneratorController {
 
+    private static final Logger log = LoggerFactory.getLogger(EmailGeneratorController.class);
+
     private final EmailGeneratorService emailGeneratorService;
+
+    public EmailGeneratorController(EmailGeneratorService emailGeneratorService) {
+        this.emailGeneratorService = emailGeneratorService;
+    }
 
     /**
      * Generates an AI reply for a given email + tone.
