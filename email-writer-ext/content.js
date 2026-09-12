@@ -1,180 +1,395 @@
-// Smart AI Email Assistant - Gmail content script
-//
-// Responsible for:
-//   1. Detecting when a Gmail compose/reply window is opened (Gmail is a
-//      single-page app, so it never triggers a normal page navigation -
-//      we have to watch the DOM ourselves via MutationObserver).
-//   2. Injecting an "AI Reply" button into Gmail's own compose toolbar,
-//      styled to match Gmail's native buttons.
-//   3. On click: reading the email thread being replied to, calling our
-//      Spring Boot backend, and inserting the generated reply directly
-//      into Gmail's contenteditable compose body.
+// AI MailCraft — Gmail Content Script
+// Detects Gmail compose/reply windows and injects an "✨ AI Reply" button.
+// Architecture: Gmail → this script → Spring Boot backend → Gemini → Gmail editor
 
-console.log('Email Writer Extension: content script loaded');
+'use strict';
 
+// ─── Configuration ────────────────────────────────────────────────────────────
 const BACKEND_URL = 'http://localhost:8080/api/email/generate';
 const DEFAULT_TONE = 'professional';
+const TONES = ['professional', 'friendly', 'casual', 'academic', 'concise'];
+const INJECTED_ATTR = 'data-aimc-injected';
+const STORAGE_KEY_TONE = 'aimc_tone';
+
+// ─── Tone persistence ─────────────────────────────────────────────────────────
+function getSavedTone(cb) {
+  try {
+    chrome.storage.local.get([STORAGE_KEY_TONE], (result) => {
+      cb(result[STORAGE_KEY_TONE] || DEFAULT_TONE);
+    });
+  } catch {
+    cb(DEFAULT_TONE);
+  }
+}
+
+function saveTone(tone) {
+  try {
+    chrome.storage.local.set({ [STORAGE_KEY_TONE]: tone });
+  } catch { /* ignore */ }
+}
+
+// ─── Compose container detection ─────────────────────────────────────────────
+/**
+ * Returns all active Gmail compose containers (each reply/compose pane).
+ * We look for the outermost wrapper that contains both a contenteditable
+ * compose area AND a toolbar row. Using multiple selector strategies so we
+ * survive Gmail class-name changes.
+ */
+function findComposeContainers() {
+  // Strategy 1: Gmail's compose form wrapper (most reliable)
+  const byForm = Array.from(document.querySelectorAll('div[jscontroller][jsaction*="compose"]'));
+
+  // Strategy 2: Elements containing both a contenteditable AND a send button
+  const byContent = Array.from(document.querySelectorAll('.M9 .aDh, .M9 .btC'))
+    .map(el => el.closest('.M9, [jscontroller]'))
+    .filter(Boolean);
+
+  // Strategy 3: role=dialog windows (reply inline / pop-out)
+  const byDialog = Array.from(document.querySelectorAll('[role="dialog"]'));
+
+  const all = [...byForm, ...byContent, ...byDialog];
+  // Deduplicate
+  return [...new Set(all)].filter(el => el && el.isConnected);
+}
 
 /**
- * Locates Gmail's compose action toolbar (the row that holds Send,
- * formatting options, attachments, etc). Gmail's internal class names are
- * not part of any public API and may change over time, so we probe a small
- * list of known selectors and use the first one that matches.
+ * Finds the compose toolbar inside a given compose container.
+ * Gmail uses several different class combinations for the toolbar row.
  */
-function findComposeToolbar() {
-  const selectors = [
+function findToolbarInContainer(container) {
+  const candidates = [
     '.btC',
     '.aDh',
     '[role="toolbar"]',
     '.gU.Up',
+    '.dC',
   ];
-
-  for (const selector of selectors) {
-    const toolbar = document.querySelector(selector);
-    if (toolbar) {
-      return toolbar;
-    }
+  for (const sel of candidates) {
+    const el = container.querySelector(sel);
+    if (el) return el;
   }
   return null;
 }
 
 /**
- * Extracts the plain text of the email thread currently being replied to,
- * so it can be sent to the backend as context for the AI reply.
+ * Finds the contenteditable compose body inside a given compose container.
  */
-function getEmailContent() {
-  const selectors = [
-    '.h7',
-    '.a3s.aiL',
-    '.gmail_quote',
-    '[role="presentation"]',
+function findComposeBodyInContainer(container) {
+  // Most specific first
+  const candidates = [
+    '[contenteditable="true"][role="textbox"][aria-label]',
+    '[contenteditable="true"][role="textbox"]',
+    '[contenteditable="true"][g_editable]',
+    '[contenteditable="true"]',
+  ];
+  for (const sel of candidates) {
+    const el = container.querySelector(sel);
+    if (el) return el;
+  }
+  return null;
+}
+
+// ─── Email thread extraction ───────────────────────────────────────────────────
+/**
+ * Extracts the email thread text being replied to.
+ * Tries several Gmail selectors in order of specificity.
+ * Falls back to looking for any quoted/original message block.
+ */
+function extractEmailContent(composeContainer) {
+  // Walk up from compose container to find the thread view
+  let threadView = composeContainer;
+  for (let i = 0; i < 10; i++) {
+    if (!threadView.parentElement) break;
+    threadView = threadView.parentElement;
+    if (
+      threadView.classList.contains('nH') ||
+      threadView.querySelector('.h7') ||
+      threadView.querySelector('.a3s')
+    ) break;
+  }
+
+  const emailSelectors = [
+    '.h7',           // Gmail message body wrapper
+    '.a3s.aiL',      // Original message in reply
+    '.a3s',          // Message body
+    '.gmail_quote',  // Quoted text block
+    '.ii.gt .a3s',   // Thread message
   ];
 
-  for (const selector of selectors) {
-    const content = document.querySelector(selector);
-    if (content) {
-      return content.innerText.trim();
+  for (const sel of emailSelectors) {
+    const el = threadView.querySelector(sel);
+    if (el) {
+      const text = el.innerText.trim();
+      if (text.length > 10) return text;
     }
   }
+
+  // Last resort: all visible text in the thread except the compose area itself
+  const allMessages = threadView.querySelectorAll('[role="listitem"], .adn');
+  for (const msg of allMessages) {
+    if (!msg.contains(composeContainer)) {
+      const text = msg.innerText.trim();
+      if (text.length > 10) return text;
+    }
+  }
+
   return '';
 }
 
+// ─── Reply insertion ──────────────────────────────────────────────────────────
 /**
- * Builds the "AI Reply" button as a <div>, cloning Gmail's own button
- * classes so it visually blends into the native toolbar.
+ * Inserts generated text into Gmail's contenteditable compose body.
+ * Uses a robust sequence: focus → check existing content → insert.
+ * Falls back through multiple insertion methods for maximum compatibility.
  */
-function createAIButton() {
-  const button = document.createElement('div');
-  button.className = 'T-I J-J5-Ji aoO v7 T-I-atl L3 ai-reply-button';
-  button.style.marginRight = '8px';
-  button.innerHTML = 'AI Reply';
-  button.setAttribute('role', 'button');
-  button.setAttribute('data-tooltip', 'Generate AI Reply');
-  return button;
+function insertReplyIntoCompose(composeBody, text) {
+  composeBody.focus();
+
+  const existingText = composeBody.innerText.trim();
+
+  if (existingText.length > 0) {
+    // Don't silently overwrite user content — append after a separator
+    const separator = document.createElement('div');
+    separator.innerHTML = '<br>';
+    composeBody.appendChild(separator);
+
+    const textNode = document.createElement('div');
+    textNode.innerText = text;
+    composeBody.appendChild(textNode);
+  } else {
+    // Empty compose box — safe to insert directly
+    // Method 1: execCommand (works in most cases)
+    const inserted = document.execCommand('insertText', false, text);
+
+    // Method 2: direct innerHTML as fallback
+    if (!inserted || composeBody.innerText.trim().length === 0) {
+      composeBody.innerHTML = text.split('\n').map(line =>
+        `<div>${line || '<br>'}</div>`
+      ).join('');
+    }
+  }
+
+  // Dispatch input + change events so Gmail's state machine registers the edit
+  composeBody.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
+  composeBody.dispatchEvent(new Event('change', { bubbles: true }));
+  composeBody.focus();
 }
 
-/**
- * Handles the click on the "AI Reply" button: shows a loading state, calls
- * the backend, and inserts the generated reply into the compose box.
- */
-async function handleAIButtonClick(button) {
-  const originalButtonText = 'AI Reply';
+// ─── Inline status message ────────────────────────────────────────────────────
+function showInlineMessage(toolbar, message, type = 'info') {
+  const existing = toolbar.querySelector('.aimc-status');
+  if (existing) existing.remove();
 
-  try {
-    button.innerHTML = 'Generating...';
-    button.disabled = true;
-    button.setAttribute('aria-disabled', 'true');
+  const msg = document.createElement('span');
+  msg.className = 'aimc-status';
+  msg.textContent = message;
+  msg.style.cssText = `
+    margin-left: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    ${type === 'error'
+      ? 'color: #dc2626; background: #fee2e2; border: 1px solid #fca5a5;'
+      : type === 'success'
+      ? 'color: #059669; background: #d1fae5; border: 1px solid #6ee7b7;'
+      : 'color: #4338ca; background: #e0e7ff; border: 1px solid #a5b4fc;'}
+  `;
 
-    const emailContent = getEmailContent();
+  toolbar.appendChild(msg);
+  if (type !== 'error') {
+    setTimeout(() => msg.remove(), 3000);
+  } else {
+    setTimeout(() => msg.remove(), 6000);
+  }
+}
 
-    const response = await fetch(BACKEND_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        emailContent,
-        tone: DEFAULT_TONE,
-      }),
+// ─── AI Reply button creation ─────────────────────────────────────────────────
+function createAIReplyButton(savedTone) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'aimc-btn-wrapper';
+
+  // Main button
+  const btn = document.createElement('button');
+  btn.className = 'aimc-btn';
+  btn.setAttribute('type', 'button');
+  btn.setAttribute('aria-label', 'Generate AI reply');
+  btn.setAttribute('title', 'Generate an AI reply using the selected tone');
+  btn.innerHTML = `<span class="aimc-icon">✨</span><span class="aimc-label">AI Reply</span>`;
+
+  // Tone dropdown arrow
+  const arrow = document.createElement('button');
+  arrow.className = 'aimc-tone-arrow';
+  arrow.setAttribute('type', 'button');
+  arrow.setAttribute('aria-label', 'Select tone');
+  arrow.setAttribute('title', 'Choose reply tone');
+  arrow.textContent = '▾';
+
+  // Tone menu
+  const menu = document.createElement('div');
+  menu.className = 'aimc-tone-menu aimc-tone-menu--hidden';
+  menu.setAttribute('role', 'menu');
+
+  let currentTone = savedTone;
+
+  TONES.forEach(tone => {
+    const item = document.createElement('button');
+    item.className = 'aimc-tone-item';
+    item.setAttribute('type', 'button');
+    item.setAttribute('role', 'menuitem');
+    item.setAttribute('data-tone', tone);
+    item.textContent = tone.charAt(0).toUpperCase() + tone.slice(1);
+    if (tone === currentTone) item.classList.add('aimc-tone-item--active');
+
+    item.addEventListener('click', (e) => {
+      e.stopPropagation();
+      currentTone = tone;
+      saveTone(tone);
+      menu.querySelectorAll('.aimc-tone-item').forEach(i => i.classList.remove('aimc-tone-item--active'));
+      item.classList.add('aimc-tone-item--active');
+      menu.classList.add('aimc-tone-menu--hidden');
     });
 
-    if (!response.ok) {
-      throw new Error(`API request failed with status ${response.status}`);
-    }
+    menu.appendChild(item);
+  });
 
-    const data = await response.json();
-    const generatedReply = data.reply ?? (typeof data === 'string' ? data : '');
+  // Toggle menu
+  arrow.addEventListener('click', (e) => {
+    e.stopPropagation();
+    menu.classList.toggle('aimc-tone-menu--hidden');
+  });
 
-    const composeBox = document.querySelector(
-      '[contenteditable="true"][role="textbox"]'
-    );
+  // Close menu when clicking outside
+  document.addEventListener('click', () => {
+    menu.classList.add('aimc-tone-menu--hidden');
+  }, { capture: true });
 
-    if (composeBox) {
-      composeBox.focus();
-      document.execCommand('insertText', false, generatedReply);
-    } else {
-      console.error('Email Writer Extension: compose box was not found');
-    }
-  } catch (error) {
-    console.error('Email Writer Extension: failed to generate reply', error);
-    alert('Failed to generate reply. Please check that the backend service is running and try again.');
-  } finally {
-    button.innerHTML = originalButtonText;
-    button.disabled = false;
-    button.removeAttribute('aria-disabled');
-  }
+  wrapper.appendChild(btn);
+  wrapper.appendChild(arrow);
+  wrapper.appendChild(menu);
+
+  // Expose currentTone getter
+  wrapper.getCurrentTone = () => currentTone;
+  wrapper.getButton = () => btn;
+
+  return wrapper;
 }
 
-/**
- * Removes any previously injected AI Reply button (to avoid duplicates when
- * Gmail re-renders the compose toolbar), finds the current toolbar, creates
- * a fresh button, wires up the click handler, and inserts it as the first
- * child of the toolbar.
- */
-function injectButton() {
-  const existingButton = document.querySelector('.ai-reply-button');
-  if (existingButton) {
-    existingButton.remove();
-  }
+// ─── Main injection logic ─────────────────────────────────────────────────────
+function injectButtonIntoContainer(container) {
+  // Skip if we already injected into this container
+  if (container.hasAttribute(INJECTED_ATTR)) return;
 
-  const toolbar = findComposeToolbar();
-  if (!toolbar) {
-    console.log('Email Writer Extension: toolbar not found');
-    return;
-  }
+  const toolbar = findToolbarInContainer(container);
+  if (!toolbar) return;
 
-  console.log('Email Writer Extension: toolbar found, creating AI button');
-  const button = createAIButton();
-  button.addEventListener('click', () => handleAIButtonClick(button));
+  container.setAttribute(INJECTED_ATTR, 'true');
 
-  toolbar.insertBefore(button, toolbar.firstChild);
-}
+  getSavedTone((savedTone) => {
+    const btnWrapper = createAIReplyButton(savedTone);
+    const btn = btnWrapper.getButton();
 
-// Watches the entire document body for DOM mutations so we can detect the
-// moment Gmail opens a compose/reply window (which happens without any
-// full page navigation).
-const observer = new MutationObserver((mutations) => {
-  for (const mutation of mutations) {
-    const addedNodes = Array.from(mutation.addedNodes);
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
 
-    const hasComposeElements = addedNodes.some((node) => {
-      if (node.nodeType !== Node.ELEMENT_NODE) {
-        return false;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="aimc-icon aimc-spin">⟳</span><span class="aimc-label">Generating…</span>`;
+
+      const composeBody = findComposeBodyInContainer(container);
+      if (!composeBody) {
+        showInlineMessage(toolbar, '⚠ Could not find the compose area.', 'error');
+        btn.disabled = false;
+        btn.innerHTML = `<span class="aimc-icon">✨</span><span class="aimc-label">AI Reply</span>`;
+        return;
       }
-      return (
-        node.matches('.aDh, .btC, [role="dialog"]') ||
-        node.querySelector('.aDh, .btC, [role="dialog"]')
-      );
+
+      const emailContent = extractEmailContent(container);
+      if (!emailContent) {
+        showInlineMessage(toolbar, '⚠ Open an email thread first, then click Reply.', 'error');
+        btn.disabled = false;
+        btn.innerHTML = `<span class="aimc-icon">✨</span><span class="aimc-label">AI Reply</span>`;
+        return;
+      }
+
+      try {
+        const tone = btnWrapper.getCurrentTone();
+        const response = await fetch(BACKEND_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emailContent, tone }),
+        });
+
+        if (!response.ok) {
+          let errMsg = 'Backend error — check that Spring Boot is running.';
+          try {
+            const errData = await response.json();
+            errMsg = errData.message || errData.error || errMsg;
+          } catch { /* ignore parse error */ }
+          throw new Error(errMsg);
+        }
+
+        const data = await response.json();
+        const reply = data.reply || '';
+        if (!reply) throw new Error('AI returned an empty reply. Please try again.');
+
+        insertReplyIntoCompose(composeBody, reply);
+        showInlineMessage(toolbar, '✓ Reply inserted!', 'success');
+
+      } catch (err) {
+        console.error('[AI MailCraft]', err);
+        const userMsg = err.message && err.message.includes('fetch')
+          ? '⚠ Cannot reach backend. Is Spring Boot running on port 8080?'
+          : `⚠ ${err.message || 'Generation failed. Please try again.'}`;
+        showInlineMessage(toolbar, userMsg, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = `<span class="aimc-icon">✨</span><span class="aimc-label">AI Reply</span>`;
+      }
     });
 
-    if (hasComposeElements) {
-      console.log('Email Writer Extension: compose window detected');
-      setTimeout(injectButton, 500);
+    // Insert at the beginning of the toolbar, before native buttons
+    toolbar.insertBefore(btnWrapper, toolbar.firstChild);
+  });
+}
+
+// ─── MutationObserver — watch for compose windows ────────────────────────────
+let debounceTimer = null;
+
+function scanForComposeWindows() {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    const containers = findComposeContainers();
+    for (const container of containers) {
+      injectButtonIntoContainer(container);
     }
+
+    // Also clean up injected markers on detached containers
+    document.querySelectorAll(`[${INJECTED_ATTR}]`).forEach(el => {
+      if (!el.isConnected) el.removeAttribute(INJECTED_ATTR);
+    });
+  }, 400);
+}
+
+const observer = new MutationObserver((mutations) => {
+  const hasRelevantChange = mutations.some(m =>
+    Array.from(m.addedNodes).some(n =>
+      n.nodeType === Node.ELEMENT_NODE && (
+        n.querySelector?.('[role="dialog"], .aDh, .btC, [contenteditable="true"]') ||
+        n.matches?.('[role="dialog"], .aDh, .btC')
+      )
+    )
+  );
+  if (hasRelevantChange) {
+    scanForComposeWindows();
   }
 });
 
-observer.observe(document.body, {
-  childList: true,
-  subtree: true,
-});
+observer.observe(document.body, { childList: true, subtree: true });
+
+// Initial scan for any already-open compose windows on script load
+scanForComposeWindows();
+
+console.log('[AI MailCraft] Content script loaded.');

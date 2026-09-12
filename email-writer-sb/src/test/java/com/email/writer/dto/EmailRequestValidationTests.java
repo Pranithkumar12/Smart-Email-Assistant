@@ -35,4 +35,21 @@ class EmailRequestValidationTests {
             assertThat(violations).isEmpty();
         }
     }
+
+    @Test
+    void emailContentExceedingMaxLengthFailsValidation() {
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+            // Create a string that exceeds the 10,000 character limit
+            String oversizedContent = "a".repeat(10001);
+            EmailRequest request = new EmailRequest(oversizedContent, "professional");
+
+            Set<ConstraintViolation<EmailRequest>> violations = validator.validate(request);
+
+            assertThat(violations).isNotEmpty();
+            assertThat(violations).anyMatch(v ->
+                    v.getPropertyPath().toString().equals("emailContent") &&
+                    v.getMessage().contains("10,000"));
+        }
+    }
 }

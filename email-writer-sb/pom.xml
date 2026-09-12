@@ -18,7 +18,7 @@
     <description>Smart AI Email Assistant - Backend REST API powered by Google Gemini</description>
 
     <properties>
-        <java.version>25</java.version>
+        <java.version>22</java.version>
         <lombok.version>1.18.46</lombok.version>
     </properties>
 

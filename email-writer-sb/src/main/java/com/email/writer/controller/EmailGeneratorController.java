@@ -21,7 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 @RequestMapping("/api/email")
-@CrossOrigin(originPatterns = { "http://localhost:5173", "chrome-extension://*" })
+@CrossOrigin(originPatterns = { "http://localhost:5173", "chrome-extension://*", "https://mail.google.com" })
 public class EmailGeneratorController {
 
     private static final Logger log = LoggerFactory.getLogger(EmailGeneratorController.class);
